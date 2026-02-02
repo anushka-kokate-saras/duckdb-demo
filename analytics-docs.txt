@@ -1,0 +1,161 @@
+Tremyda Analytics: What We Built and How It Works
+
+Overview
+There are two main Lambda functions:
+1) calculate analytics (tremyda-calculate-analytics.mjs)
+2) get analytics (tremyda-get-analytics.mjs)
+
+The pipeline:
+- Raw readings are stored in S3 (long format: one row per metric).
+- calculate-analytics reads raw parquet and writes daily rollups to the analytics bucket.
+- get-analytics reads those daily rollups and produces summaries for the dashboard.
+
+Current Design Choices (final state)
+- We keep only subject_rollup_daily in analytics.
+- We do NOT write hierarchy_rollup_daily anymore.
+- We use leaf-only node_path (no path expansion).
+- Metric labels are kept for metric_rows_count only.
+- Subject/device counts are deduped at the reading_type level.
+- Reading events count is based on subject+device+reading_type+timestamp.
+
+Terminology
+- metric row: one metric value (e.g., systolic or diastolic).
+- reading event: one reading for a subject/device at a timestamp.
+- metric_rows_count: total metric rows.
+- reading_events_count: distinct events (not multiplied by metric count).
+
+------------------------------------------------------------
+1) calculate-analytics (tremyda-calculate-analytics.mjs)
+
+Input
+- raw bucket/prefix
+- analytics bucket/prefix
+- window mode and date(s)
+
+What it does
+- Reads raw parquet for a specific day and root.
+- Normalizes data into a canonical "readings" view.
+- Creates a subject-level rollup:
+  - subject_id + device_id + reading_type + metric_label + date
+  - counts reading events and metric rows
+  - captures min/max metric_value per group
+- Writes parquet:
+  s3://<analyticsBucket>/<analyticsPrefix>/subject_rollup_daily/root_hierarchy_id=<root>/date=YYYY-MM-DD/part-000.parquet
+
+Why only subject_rollup_daily
+- hierarchy rollup can cause double counting across paths.
+- subject rollup gives true unique subject/device counts.
+
+Schema (subject_rollup_daily)
+- root_hierarchy_id
+- node_path
+- date
+- subject_id
+- device_id
+- reading_type
+- device_type
+- metric_label
+- reading_events_count
+- min_ts / max_ts
+- metric_rows_count
+- metric_min_value / metric_max_value
+
+------------------------------------------------------------
+2) get-analytics (tremyda-get-analytics.mjs)
+
+Input
+- analytics bucket/prefix
+- optional list of roots
+- outputs rolling windows:
+  - last_day
+  - last_week
+  - last_year
+
+What it does
+- Discovers root_hierarchy_id values by scanning analytics keys.
+- Downloads only date partitions needed for the window.
+- Aggregates:
+  - subjects_count, devices_count, reading_events_count, metric_rows_count
+  - grouped by reading_type
+  - metric_rows_count also grouped by metric_label
+- Outputs a summary JSON (BigInt-safe)
+
+Output shape (summary)
+- summaries.subject_rollup_daily.last_day.byReadingType.<reading_type>
+  - subjects_count
+  - devices_count
+  - reading_events_count
+  - metric_rows_count
+  - metrics.<metric_label>.metric_rows_count
+- summaries.subject_rollup_daily.last_day.total
+  - totals across reading types
+
+Future Optimization (window selection)
+- For performance, only compute the windows the user needs.
+- Example: if the user only wants "last_day", skip last_week/last_year.
+- This reduces S3 reads and DuckDB scan time.
+- Aggregation queries should evolve based on what you want to report (counts, min/max, per metric label, per reading type, per subject/device).
+
+Production Integration Flows (future)
+1) Event-driven trigger
+   - When readings stop (or ingestion batch completes), send an API call to trigger calculate-analytics.
+   - The Lambda computes rollups for that date and writes to analytics S3.
+
+2) Scheduled trigger (EventBridge)
+   - Run calculate-analytics on a schedule (every 5 or 15 minutes).
+   - Use window.mode=single and datasetDate=today (UTC) and overwrite the same date partition.
+   - This keeps today's rollup continuously updated.
+
+Why metric_label is handled this way
+- Blood pressure has two metrics (systolic/diastolic).
+- If we count subjects/devices per metric label, it doubles.
+- So we count subjects/devices at the reading_type level only.
+
+------------------------------------------------------------
+Hourly vs Daily Processing
+
+Hourly approach (recommended if near-real-time is needed)
+- Run calculate-analytics every hour for today's date.
+- Use window.mode=single and datasetDate=today (UTC).
+- Overwrite today's date partition each run.
+
+Daily approach (lower cost)
+- Run calculate-analytics once per day for yesterday (UTC).
+- Store one partition per date.
+- get-analytics reads only needed date partitions for windows.
+
+Scalability Notes
+- get-analytics cost scales with number of date partitions read.
+- last_year is heavier; daily/weekly is cheap.
+- For large historical queries, consider monthly/yearly rollups later.
+
+------------------------------------------------------------
+Common Issues and Fixes
+
+1) Schema mismatch in analytics reads
+- Cause: old parquet files without new columns (e.g., device_id or min/max).
+- Fix: delete old analytics partitions and re-run calculate-analytics.
+
+2) Double counting subjects/devices
+- Cause: aggregating by metric_label or by hierarchy path.
+- Fix: use subject rollup only and count distinct subject_id/device_id.
+
+3) No roots found in analytics bucket
+- Cause: wrong prefix or discovery using CommonPrefixes.
+- Fix: scan object keys and extract root_hierarchy_id=... from key names.
+
+------------------------------------------------------------
+How to request a specific month (example: Jan 2025)
+- If using SQL directly:
+  SELECT reading_type, COUNT(DISTINCT subject_id), COUNT(DISTINCT device_id),
+         SUM(reading_events_count), SUM(metric_rows_count)
+  FROM subject_rollup_daily_v
+  WHERE date BETWEEN '2025-01-01' AND '2025-01-31'
+  GROUP BY 1;
+
+------------------------------------------------------------
+Quick Recap
+- calculate-analytics: writes daily subject rollups.
+- get-analytics: aggregates those rollups into dashboards.
+- Metrics are safe for multi-parameter readings (BP, etc).
+- Subject/device counts are deduped at reading_type level.
